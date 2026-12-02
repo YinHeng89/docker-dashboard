@@ -2,7 +2,7 @@
 // 注意：镜像更新检测逻辑已统一到 routes/update.js，本文件仅保留容器重建功能
 const http = require('http');
 const { getSelfContainerId } = require('../lib/utils');
-const { invalidateResultCache } = require('./update');
+const { refreshResultCacheFromImage } = require('./update');
 
 // ---------- Docker socket 请求封装 ----------
 function dockerRequest(method, pathStr, body) {
@@ -172,8 +172,8 @@ async function handleUpdateStream(req, res) {
       send({ type: 'log', stream: 'stdout', message: line });
     });
     await pullPromise;
-    // 镜像已更新：清掉旧的远端 digest 缓存，下次检查必须回源 Registry
-    invalidateResultCache(imageName);
+    // 镜像已更新：用刚拉取的 digest 刷新检查缓存，避免误报且离线也能显示"已最新"
+    await refreshResultCacheFromImage(imageName);
     send({ type: 'progress', percent: 50, message: '镜像拉取完成' });
     console.log(`[UpdateStream] 镜像拉取完成`);
 

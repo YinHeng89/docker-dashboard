@@ -60,6 +60,21 @@ function invalidateResultCache(imageName) {
   return deleted;
 }
 
+// 更稳的更新后处理：用刚拉取到本地的 digest 刷新缓存，而不是简单删除。
+// 这样服务端连不上 Registry 时仍能正确显示"已最新"，也不会复活旧的误报角标。
+async function refreshResultCacheFromImage(imageName) {
+  const parsed = parseImageName(imageName);
+  if (!parsed) return false;
+  const digests = await getLocalRepoDigests(imageName);
+  const digest = digests[0]?.split('@')[1] || null;
+  if (!digest) {
+    invalidateResultCache(imageName);
+    return false;
+  }
+  setCachedResult(parsed.registry, parsed.repo, parsed.tag, { remoteDigest: digest });
+  return true;
+}
+
 // 每 30 分钟清理一次过期缓存
 setInterval(() => {
   const now = Date.now();
@@ -479,7 +494,9 @@ async function checkContainerUpdate(containerId) {
 
   // 7. 处理结果
   if (remoteResult.error) {
-    return { imageName, containerName, status: 'network_error', errorCode: remoteResult.error, hasUpdate: false, currentDigest: localDigest, error: remoteResult.message };
+    const detail = remoteResult.message || remoteResult.error || '未知网络错误';
+    logError(`checkContainerUpdate → Registry 不可达: ${detail}（请检查服务器 DNS / 代理 / 出站网络）`);
+    return { imageName, containerName, status: 'network_error', errorCode: remoteResult.error, hasUpdate: false, currentDigest: localDigest, error: `无法连接 Registry: ${detail}（请检查服务器 DNS / 代理 / 出站网络）` };
   }
 
   switch (remoteResult.statusCode) {
@@ -611,7 +628,7 @@ async function updateComposeServices(containers, projectName, res) {
           } catch (e) {
             logError(`获取重建后容器 ${c.containerName} 失败: ${e.message}`);
           }
-          if (imageName) invalidateResultCache(imageName);
+          if (imageName) await refreshResultCacheFromImage(imageName);
           markUpdated({ containerId: c.containerId, newContainerId, containerName: c.containerName });
         }
       } catch (e) { logError(`回写检测状态失败: ${e.message}`); }
@@ -682,4 +699,4 @@ async function handleCheckAllUpdates(req, res) {
   } catch (e) { logError(`handleCheckAllUpdates → ${e.message}`); res.status(500).json({ error: e.message }); }
 }
 
-module.exports = { handleUpdateStream, handleCheckUpdate, handleCheckAllUpdates, checkContainerUpdate, invalidateResultCache };
+module.exports = { handleUpdateStream, handleCheckUpdate, handleCheckAllUpdates, checkContainerUpdate, invalidateResultCache, refreshResultCacheFromImage };
