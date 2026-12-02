@@ -87,7 +87,7 @@ setInterval(() => {
 // ==================== 工具函数 ====================
 
 // Docker socket 请求
-function dockerRequest(method, pathStr, body) {
+function dockerRequest(method, pathStr, body, timeoutMs = 60000) {
   const startTime = Date.now();
   const shortPath = pathStr.length > 120 ? pathStr.slice(0, 120) + '...' : pathStr;
   log(`dockerRequest → ${method} ${shortPath}`);
@@ -112,7 +112,7 @@ function dockerRequest(method, pathStr, body) {
       });
     });
     req.on('error', (e) => settle(() => reject(e)));
-    req.setTimeout(60000, () => settle(() => { req.destroy(); reject(new Error('Docker socket 超时')); }));
+    req.setTimeout(timeoutMs, () => settle(() => { req.destroy(); reject(new Error('Docker socket 超时')); }));
     if (body) req.write(JSON.stringify(body));
     req.end();
   });
@@ -187,6 +187,24 @@ async function getLocalRepoDigests(imageName) {
     log(`getLocalRepoDigests → ${imageName}: ${digests.length > 0 ? digests.map(d => d.split('@')[1]?.slice(0, 19)).join(', ') : '无（本地构建）'}`);
     return digests;
   } catch (e) { logError(`getLocalRepoDigests → ${e.message}`); return []; }
+}
+
+// 通过 Docker daemon 查询 Registry 中的远端 digest（GET /distribution/{name}/json）
+// 这条路由由 daemon 自己访问 Registry，和 `docker pull` 同源，绕开面板 Node 进程与 daemon 之间的网络/代理差异
+async function fetchRemoteDigestViaDaemon(imageName) {
+  const start = Date.now();
+  try {
+    const info = await dockerRequest('GET', `/distribution/${encodeURIComponent(imageName)}/json`, null, 15000);
+    const digest = info?.Descriptor?.digest;
+    if (typeof digest === 'string' && /^sha256:[a-f0-9]{64}$/.test(digest)) {
+      log(`fetchRemoteDigestViaDaemon → ${imageName}: ${digest} (${Date.now() - start}ms)`);
+      return digest;
+    }
+    logError(`fetchRemoteDigestViaDaemon → 无效 digest: ${JSON.stringify(info).slice(0, 200)}`);
+  } catch (e) {
+    logError(`fetchRemoteDigestViaDaemon → 失败: ${e.message} (${Date.now() - start}ms)`);
+  }
+  return null;
 }
 
 // ==================== OAuth2 Token 获取（通用，支持所有 Registry） ====================
@@ -460,29 +478,35 @@ async function checkContainerUpdate(containerId) {
   }
   const localDigest = localRepoDigests[0]?.split('@')[1] || null;
 
-  // 6. 远端 manifest（通用 OAuth2 token 流程，支持 Docker Hub / GHCR / 自建 Registry）
+  // 6. 远端 digest：优先问 Docker daemon（与 docker pull 同源），失败再回退 Node 直连 Registry
   let remoteResult, token;
   const registryLabel = parsed.registry === 'registry-1.docker.io' ? 'Docker Hub' : parsed.registry;
   try {
-    token = await getRegistryToken(parsed.registry, parsed.repo);
-    remoteResult = await fetchRegistryManifest(parsed.registry, parsed.repo, parsed.tag, token);
+    const daemonDigest = await fetchRemoteDigestViaDaemon(imageName);
+    if (daemonDigest) {
+      log(`checkContainerUpdate → 使用 daemon 返回的远端 digest，跳过 Node 直连`);
+      remoteResult = { statusCode: 200, digest: daemonDigest };
+    } else {
+      token = await getRegistryToken(parsed.registry, parsed.repo);
+      remoteResult = await fetchRegistryManifest(parsed.registry, parsed.repo, parsed.tag, token);
 
-    // 重试策略：manifest 返回 401/404 时，尝试获取/刷新 token
-    // 场景 1）无 token + 401/404 → 多路径获取 token
-    // 场景 2）有 token + 404 → token 可能无效，尝试无 token 请求或重新获取 token
-    if (remoteResult.statusCode === 401 || remoteResult.statusCode === 404) {
-      const shouldRetry = !token || remoteResult.statusCode === 404;
-      if (shouldRetry) {
-        log(`checkContainerUpdate → ${registryLabel} 返回 ${remoteResult.statusCode}，尝试补获/刷新 token 重试`);
-        // 多路径尝试获取 WWW-Authenticate
-        const wwwAuth = remoteResult.wwwAuthenticate
-          || await getAuthFromManifest(parsed.registry, parsed.repo, parsed.tag)
-          || await getV2WwwAuth(parsed.registry);
-        if (wwwAuth) {
-          const newToken = await getTokenFromWwwAuth(parsed.registry, parsed.repo, wwwAuth);
-          if (newToken && newToken !== token) {
-            log(`checkContainerUpdate → 已获取 token，重试 manifest`);
-            remoteResult = await fetchRegistryManifest(parsed.registry, parsed.repo, parsed.tag, newToken);
+      // 重试策略：manifest 返回 401/404 时，尝试获取/刷新 token
+      // 场景 1）无 token + 401/404 → 多路径获取 token
+      // 场景 2）有 token + 404 → token 可能无效，尝试无 token 请求或重新获取 token
+      if (remoteResult.statusCode === 401 || remoteResult.statusCode === 404) {
+        const shouldRetry = !token || remoteResult.statusCode === 404;
+        if (shouldRetry) {
+          log(`checkContainerUpdate → ${registryLabel} 返回 ${remoteResult.statusCode}，尝试补获/刷新 token 重试`);
+          // 多路径尝试获取 WWW-Authenticate
+          const wwwAuth = remoteResult.wwwAuthenticate
+            || await getAuthFromManifest(parsed.registry, parsed.repo, parsed.tag)
+            || await getV2WwwAuth(parsed.registry);
+          if (wwwAuth) {
+            const newToken = await getTokenFromWwwAuth(parsed.registry, parsed.repo, wwwAuth);
+            if (newToken && newToken !== token) {
+              log(`checkContainerUpdate → 已获取 token，重试 manifest`);
+              remoteResult = await fetchRegistryManifest(parsed.registry, parsed.repo, parsed.tag, newToken);
+            }
           }
         }
       }
@@ -699,4 +723,4 @@ async function handleCheckAllUpdates(req, res) {
   } catch (e) { logError(`handleCheckAllUpdates → ${e.message}`); res.status(500).json({ error: e.message }); }
 }
 
-module.exports = { handleUpdateStream, handleCheckUpdate, handleCheckAllUpdates, checkContainerUpdate, invalidateResultCache, refreshResultCacheFromImage };
+module.exports = { handleUpdateStream, handleCheckUpdate, handleCheckAllUpdates, checkContainerUpdate, invalidateResultCache, refreshResultCacheFromImage, fetchRemoteDigestViaDaemon };
