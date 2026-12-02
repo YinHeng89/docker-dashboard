@@ -50,6 +50,15 @@ function setCachedResult(registry, repo, tag, data) {
   resultCache.set(key, { data, cachedAt: Date.now() });
   log(`resultCache → 缓存 ${key}`);
 }
+// 更新成功后按镜像失效：下次检查必须回源 Registry，避免用旧 digest 误报"可更新"
+function invalidateResultCache(imageName) {
+  const parsed = parseImageName(imageName);
+  if (!parsed) return false;
+  const key = `${parsed.registry}/${parsed.repo}:${parsed.tag}`;
+  const deleted = resultCache.delete(key);
+  if (deleted) log(`resultCache → 更新后失效 ${key}`);
+  return deleted;
+}
 
 // 每 30 分钟清理一次过期缓存
 setInterval(() => {
@@ -565,6 +574,7 @@ async function updateComposeServices(containers, projectName, res) {
   let done = 0;
   let actuallyUpdated = 0;
   let failedServices = [];
+  const updatedContainers = [];
   const selfId = getSelfContainerId()?.slice(0, 12); // 自身容器短 ID
 
   for (const svcName of serviceNames) {
@@ -587,11 +597,22 @@ async function updateComposeServices(containers, projectName, res) {
     for (const c of svcContainers) sendProgress(res, { type: 'step', container: c.containerId, containerName: c.containerName, step: uc === 0 ? 'done' : 'error', message: uc === 0 ? `${svcName} 完成` : `${svcName} 失败`, percent: Math.round(((done + 1) / serviceNames.length) * 100) });
     if (uc === 0) {
       actuallyUpdated++;
-      // 更新成功 → 回写检测表，清除"可更新"标记（否则铃铛计数不归零、刷新后复活）
+      // 更新成功 → 清镜像缓存并回写检测表，清除"可更新"标记（否则铃铛计数不归零、刷新后复活）
       try {
         const { markUpdated } = require('../services/auto-update.service');
         for (const c of svcContainers) {
-          markUpdated({ containerId: c.containerId, containerName: c.containerName });
+          let imageName = '';
+          let newContainerId;
+          try {
+            const fresh = await dockerRequest('GET', `/containers/${encodeURIComponent(c.containerName)}/json`);
+            imageName = fresh.Config?.Image || '';
+            newContainerId = fresh.Id || undefined;
+            updatedContainers.push({ oldId: c.containerId, newId: newContainerId, name: c.containerName });
+          } catch (e) {
+            logError(`获取重建后容器 ${c.containerName} 失败: ${e.message}`);
+          }
+          if (imageName) invalidateResultCache(imageName);
+          markUpdated({ containerId: c.containerId, newContainerId, containerName: c.containerName });
         }
       } catch (e) { logError(`回写检测状态失败: ${e.message}`); }
     } else failedServices.push(svcName);
@@ -600,7 +621,7 @@ async function updateComposeServices(containers, projectName, res) {
   if (actuallyUpdated === 0) {
     sendProgress(res, { type: 'all-error', message: `所有服务均被跳过或失败，未完成任何更新${failedServices.length > 0 ? '（' + failedServices.join(', ') + '）' : ''}`, failed: failedServices, percent: 100 });
   } else {
-    sendProgress(res, { type: 'all-done', message: `更新完成（${actuallyUpdated}/${serviceNames.length} 个服务）${failedServices.length > 0 ? '，失败: ' + failedServices.join(', ') : ''}`, failed: failedServices, percent: 100 });
+    sendProgress(res, { type: 'all-done', message: `更新完成（${actuallyUpdated}/${serviceNames.length} 个服务）${failedServices.length > 0 ? '，失败: ' + failedServices.join(', ') : ''}`, failed: failedServices, percent: 100, containers: updatedContainers });
   }
   log(`── updateComposeServices 结束 ${Date.now() - startTime}ms ──`);
 }
@@ -661,4 +682,4 @@ async function handleCheckAllUpdates(req, res) {
   } catch (e) { logError(`handleCheckAllUpdates → ${e.message}`); res.status(500).json({ error: e.message }); }
 }
 
-module.exports = { handleUpdateStream, handleCheckUpdate, handleCheckAllUpdates, checkContainerUpdate };
+module.exports = { handleUpdateStream, handleCheckUpdate, handleCheckAllUpdates, checkContainerUpdate, invalidateResultCache };

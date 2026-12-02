@@ -389,20 +389,31 @@ export default function ContainerPage({
               setUpdateProgress(100)
               setUpdatePhase('success')
               success(msg.message || t('containers.updateSuccess'))
-              // 立即本地把"可更新"改为"已最新"，不等下一次检测/重新获取
+              // 立即本地把"可更新"改为"已最新"，并把状态从旧容器 ID 迁到新 ID
+              // compose 重建后 ID 会变；只改旧 ID 会让新卡片无状态、旧状态残留
+              const updatedList: { oldId?: string; newId?: string; name?: string }[] =
+                Array.isArray(msg.containers) && msg.containers.length > 0
+                  ? msg.containers
+                  : [{ oldId: msg.oldId || c.id, newId: msg.newId, name: msg.name }]
               setUpdateResults(prev => {
-                const old = prev[c.id]
-                if (!old) return prev
-                return {
-                  ...prev,
-                  [c.id]: {
+                const next = { ...prev }
+                for (const item of updatedList) {
+                  const oldId = item.oldId || c.id
+                  const newId = item.newId || oldId
+                  const old = next[oldId] || next[newId]
+                  if (!old) continue
+                  if (newId !== oldId) delete next[oldId]
+                  next[newId] = {
                     ...old,
+                    containerId: newId,
+                    containerName: item.name || old.containerName,
                     hasUpdate: false,
                     status: 'up_to_date',
                     currentDigest: old.remoteDigest || old.currentDigest,
                     error: undefined,
-                  },
+                  }
                 }
+                return next
               })
               setUpdatingContainer(null)
               // 刷新容器真实状态与新项目列表（不动 updateResults，否则会重新读回旧标记）
