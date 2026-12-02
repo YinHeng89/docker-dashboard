@@ -32,8 +32,9 @@ function setCachedToken(registry, repo, token, expiresInSec = 300) {
   log(`tokenCache → 缓存 ${key} (${expiresInSec}s)`);
 }
 
-// 更新结果缓存: 6 小时，key = "registry/repo:tag"
-const RESULT_CACHE_TTL = 6 * 60 * 60 * 1000;
+// 更新结果缓存: 30 分钟（仅作 daemon/Registry 不可用时的兜底，不作为实时真相源）
+// key = "registry/repo:tag"
+const RESULT_CACHE_TTL = 30 * 60 * 1000;
 const resultCache = new Map();
 function getCachedResult(registry, repo, tag) {
   const key = `${registry}/${repo}:${tag}`;
@@ -457,29 +458,20 @@ async function checkContainerUpdate(containerId) {
   if (!parsed) return { imageName, containerName, status: 'parse_error', hasUpdate: false, error: '无法解析镜像名' };
   log(`checkContainerUpdate → registry=${parsed.registry}, repo=${parsed.repo}, tag=${parsed.tag}`);
 
-  // 4. 查结果缓存（6 小时内跳过远端查询）
-  const cached = getCachedResult(parsed.registry, parsed.repo, parsed.tag);
-  if (cached) {
-    // 缓存命中，仍需获取本地 RepoDigests 比较
-    const localRepoDigests = await getLocalRepoDigests(imageName);
-    if (localRepoDigests.length === 0) {
-      return { imageName, containerName, status: 'local_image', hasUpdate: false, message: '本地镜像，无法检测更新' };
-    }
-    const localDigest = localRepoDigests[0]?.split('@')[1] || null;
-    const hasUpdate = !localRepoDigests.some(d => d.includes(cached.remoteDigest));
-    log(`checkContainerUpdate → 缓存命中 hasUpdate=${hasUpdate} (${Date.now() - stepStart}ms)`);
-    return { imageName, containerName, status: hasUpdate ? 'update_available' : 'up_to_date', hasUpdate, currentDigest: localDigest, remoteDigest: cached.remoteDigest, tag: parsed.tag, cached: true };
-  }
-
-  // 5. 本地 RepoDigests
+  // 4. 本地 RepoDigests（用于和远端 digest 比较）
   const localRepoDigests = await getLocalRepoDigests(imageName);
   if (localRepoDigests.length === 0) {
     return { imageName, containerName, status: 'local_image', hasUpdate: false, message: '本地镜像，无法检测更新' };
   }
   const localDigest = localRepoDigests[0]?.split('@')[1] || null;
 
-  // 6. 远端 digest：优先问 Docker daemon（与 docker pull 同源），失败再回退 Node 直连 Registry
+  // 5. 远端 digest（实时优先，缓存只作兜底）：
+  //    daemon 实时查询 → Node 直连 Registry → 缓存（stale）
+  //    绝不因为缓存命中就跳过实时查询，否则 Registry 推了新版本后 6h/30min 内会误报"已最新"
   let remoteResult, token;
+  let usedCache = false;
+  const cached = getCachedResult(parsed.registry, parsed.repo, parsed.tag);
+  if (cached) log(`checkContainerUpdate → 命中缓存 digest=${cached.remoteDigest?.slice(0, 19)}，仍继续实时查询`);
   const registryLabel = parsed.registry === 'registry-1.docker.io' ? 'Docker Hub' : parsed.registry;
   try {
     const daemonDigest = await fetchRemoteDigestViaDaemon(imageName);
@@ -513,14 +505,18 @@ async function checkContainerUpdate(containerId) {
     }
   } catch (e) {
     logError(`checkContainerUpdate → Registry 连接失败: ${e.message}`);
-    return { imageName, containerName, status: 'network_error', hasUpdate: false, currentDigest: localDigest, error: `无法连接 Registry: ${e.message}` };
+    if (!cached) return { imageName, containerName, status: 'network_error', hasUpdate: false, currentDigest: localDigest, error: `无法连接 Registry: ${e.message}` };
+    remoteResult = { statusCode: 200, digest: cached.remoteDigest };
+    usedCache = true;
   }
 
-  // 7. 处理结果
+  // 7. 处理结果（网络失败且有旧缓存 → 降级返回缓存，并标记 stale）
   if (remoteResult.error) {
     const detail = remoteResult.message || remoteResult.error || '未知网络错误';
     logError(`checkContainerUpdate → Registry 不可达: ${detail}（请检查服务器 DNS / 代理 / 出站网络）`);
-    return { imageName, containerName, status: 'network_error', errorCode: remoteResult.error, hasUpdate: false, currentDigest: localDigest, error: `无法连接 Registry: ${detail}（请检查服务器 DNS / 代理 / 出站网络）` };
+    if (!cached) return { imageName, containerName, status: 'network_error', errorCode: remoteResult.error, hasUpdate: false, currentDigest: localDigest, error: `无法连接 Registry: ${detail}（请检查服务器 DNS / 代理 / 出站网络）` };
+    remoteResult = { statusCode: 200, digest: cached.remoteDigest };
+    usedCache = true;
   }
 
   switch (remoteResult.statusCode) {
@@ -528,13 +524,14 @@ async function checkContainerUpdate(containerId) {
       if (!remoteResult.digest) {
         return { imageName, containerName, status: 'manifest_error', hasUpdate: false, currentDigest: localDigest, error: '未返回 digest' };
       }
-      // 缓存成功的远端 digest
-      setCachedResult(parsed.registry, parsed.repo, parsed.tag, { remoteDigest: remoteResult.digest });
+      // 仅实时结果刷新缓存；缓存兜底时不续期，保证 30 分钟后强制再查
+      if (!usedCache) setCachedResult(parsed.registry, parsed.repo, parsed.tag, { remoteDigest: remoteResult.digest });
       const hasUpdate = !localRepoDigests.some(d => d.includes(remoteResult.digest));
-      log(`checkContainerUpdate → 本地=${localDigest?.slice(0, 19)} 远端=${remoteResult.digest.slice(0, 19)} hasUpdate=${hasUpdate} (${Date.now() - stepStart}ms)`);
+      log(`checkContainerUpdate → 本地=${localDigest?.slice(0, 19)} 远端=${remoteResult.digest.slice(0, 19)} hasUpdate=${hasUpdate} ${usedCache ? '(stale 缓存兜底)' : '(实时)'} (${Date.now() - stepStart}ms)`);
       return {
         imageName, containerName, status: hasUpdate ? 'update_available' : 'up_to_date', hasUpdate,
         currentDigest: localDigest, remoteDigest: remoteResult.digest, tag: parsed.tag,
+        cached: usedCache, stale: usedCache,
       };
     case 404: return { imageName, containerName, status: 'image_not_found', hasUpdate: false, currentDigest: localDigest, error: '镜像或 Tag 不存在' };
     case 401: return { imageName, containerName, status: 'auth_required', hasUpdate: false, currentDigest: localDigest, error: '需要仓库认证' };
